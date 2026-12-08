@@ -1,0 +1,28 @@
+[package]
+name = "oxiimg-avif-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Safe isolated libavif and libaom FFI bindings for oxiimg, built by NDDev (https://nddev.ai)."
+readme = "README.md"
+keywords = ["avif", "libavif", "libaom", "ffi", "image"]
+categories = ["multimedia::images", "multimedia::encoding", "external-ffi-bindings"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unsafe_code = "allow"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+libaom-sys = { workspace = true }
+libavif-sys = { workspace = true }
+thiserror = { workspace = true }

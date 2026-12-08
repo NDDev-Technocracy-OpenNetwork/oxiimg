@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  source:
+    name: Source checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Prepare source checks
+        id: setup
+        uses: NDDev-Technocracy-OpenNetwork/nddev-ci/actions/prepare@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+        with:
+          managed: false
+          toolchains: rust
+          rust-components: rustfmt
+          tools: cargo-deny@0.22.2,cargo-shear@1.14.1
+      - name: Run source checks and docs.rs rustdoc
+        id: project
+        shell: bash
+        run: |
+          just check
+          DOCS_RS=1 RUSTDOCFLAGS="--cfg docsrs" cargo doc --workspace --locked --no-deps --all-features
+      - name: Complete source checks
+        if: always()
+        uses: NDDev-Technocracy-OpenNetwork/nddev-ci/actions/complete@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+        with:
+          status: ${{ job.status }}
+          project-outcome: ${{ steps.project.outcome }}
+          task: source checks
+          task-type: test
+          name: source
+          read-token: ${{ steps.setup.outputs.read-token }}
+
+  native:
+    name: Native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Prepare native job
+        id: setup
+        uses: NDDev-Technocracy-OpenNetwork/nddev-ci/actions/prepare@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+        with:
+          managed: false
+          toolchains: rust
+          rust-components: rustfmt,clippy
+          tools: cargo-deny@0.22.2,cargo-nextest@0.9.152,cargo-shear@1.14.1
+      - name: Install NASM on x86_64 Linux
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+          nasm -v
+      - name: Install NASM on x86_64 Windows
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          choco install nasm -y --no-progress
+          export PATH="/c/Program Files/NASM:$PATH"
+          nasm -v
+      - name: Qualify current platform
+        id: project
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -d "/c/Program Files/NASM" ]; then
+            export PATH="/c/Program Files/NASM:$PATH"
+          fi
+          just setup
+          if [ "$EVENT" = pull_request ]; then
+            just test
+          else
+            just verify
+          fi
+      - name: Complete native job
+        if: always()
+        uses: NDDev-Technocracy-OpenNetwork/nddev-ci/actions/complete@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+        with:
+          status: ${{ job.status }}
+          project-outcome: ${{ steps.project.outcome }}
+          task: native platform qualification
+          task-type: build
+          name: native-${{ runner.os }}-${{ runner.arch }}
+          read-token: ${{ steps.setup.outputs.read-token }}
+
+  merge-stops:
+    uses: NDDev-Technocracy-OpenNetwork/nddev-ci/.github/workflows/merge-stops.yml@8c8177ec5a43c49cb00602e11fafb62d41e9895d # v0.7.1
+    with:
+      mode: public-hosted
+    permissions:
+      contents: read
