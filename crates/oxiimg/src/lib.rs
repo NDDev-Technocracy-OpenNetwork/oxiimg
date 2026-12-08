@@ -32,7 +32,9 @@ pub use crate::codecs::{
     extract_webp_metadata, inspect_webp_canvas, mux_webp_metadata, quantize_luma_palette,
 };
 pub use crate::error::OxiimgError;
-pub use crate::metric::{PerceptualScorer, Ssimulacra2Scorer};
+pub use crate::metric::{
+    PerceptualScorer, PreparedReference, PreparedSsimulacra2Reference, Ssimulacra2Scorer,
+};
 #[cfg(feature = "pdf")]
 pub use crate::pdf::{PdfPageResult, PdfRenderOptions, optimize_pdf, render_pdf_page};
 pub use crate::pipeline::{
