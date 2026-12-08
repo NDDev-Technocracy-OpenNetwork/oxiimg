@@ -22,7 +22,7 @@ Vendoring C sources directly inside the `oxiimg` crate would duplicate upstream 
 1. Isolate all `unsafe` AVIF FFI code inside a single minimal workspace crate: `crates/oxiimg-avif-ffi`.
 2. Wrap the existing `libavif-sys` (`default-features = false`, `features = ["codec-aom"]`) and `libaom-sys` crates rather than vendoring C sources directly.
 3. Keep `unsafe_code = "forbid"` across the workspace root and `crates/oxiimg`. Override only `unsafe_code = "allow"` in `crates/oxiimg-avif-ffi/Cargo.toml` while keeping `clippy::all = "deny"` and `unreachable_pub = "warn"`.
-4. Require RAII drop guards for every native allocation (`avifImage`, `avifEncoder`, `avifDecoder`, `avifRWData`), explicit dimension and pixel-count caps on decode, NUL-byte validation on codec options, a `// SAFETY:` comment above every `unsafe` block, and dedicated unit tests covering every `unsafe` block and error path.
+4. Require RAII drop guards for every native allocation (`avifImage`, `avifEncoder`, `avifDecoder`, `avifRWData`), explicit dimension and pixel-count caps on decode, NUL-byte validation on codec options, a `// SAFETY:` comment above every `unsafe` block, and dedicated unit tests covering every reachable `unsafe` block and error path. Native C allocator out-of-memory returns (`avif*Create` returning `NULL`) are checked and converted to `AvifFfiError::AllocationFailed`, though deterministic OOM injection is not feasible without replacing the global C allocator.
 5. Guard native FFI execution under `#[cfg(docsrs)]` and configure `[package.metadata.docs.rs]` so docs.rs builds offline without compiling C toolchains.
 
 ## Consequences
@@ -34,5 +34,5 @@ Vendoring C sources directly inside the `oxiimg` crate would duplicate upstream 
 ## Verification
 
 - Workspace Cargo lints reject any `unsafe` block outside `crates/oxiimg-avif-ffi`.
-- `crates/oxiimg-avif-ffi` unit tests exercise every `unsafe` block across valid encodes, decodes, 8-bit and 10-bit modes, `YUV400`/`YUV420`/`YUV444`, alpha, `2x2` tiling, `tune=iq` and `tune=ssimulacra2`, ICC/EXIF/XMP metadata round-trips, and error paths.
+- `crates/oxiimg-avif-ffi` unit tests exercise every reachable `unsafe` block across valid encodes, padded-stride views, decodes, 8-bit and 10-bit modes, `YUV400`/`YUV420`/`YUV422`/`YUV444`, alpha, `2x2` and automatic tiling, `tune=iq`/`ssimulacra2`/`ssim`/`psnr`, limited and full CICP ranges, ICC/EXIF/XMP metadata round-trips, deterministic `DecodeLimits` enforcement, and early post-allocation error exits.
 - `DOCS_RS=1 RUSTDOCFLAGS="--cfg docsrs" cargo doc --workspace --locked --no-deps --all-features` succeeds cleanly.

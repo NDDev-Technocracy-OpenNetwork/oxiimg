@@ -465,3 +465,285 @@ fn pdf_feature_renders_optimizes_and_enforces_resource_limits() {
         Err(OxiimgError::ResourceLimit(_))
     ));
 }
+
+#[test]
+fn small_4x4_image_reports_honest_met_target_for_requested_and_unrequested_targets() {
+    let tiny = synthetic_color_photo(4, 4);
+    for mode in [
+        EncodeMode::Auto,
+        EncodeMode::Avif,
+        EncodeMode::WebpLossy,
+        EncodeMode::WebpLosslessPalette,
+    ] {
+        let with_target = optimize_pixels(
+            tiny.as_view(),
+            &OptimizeOptions {
+                mode,
+                target_ssimulacra2: Some(80.5),
+                speed_preset: SpeedPreset::FastWire,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(with_target.ssimulacra2, None, "mode={mode:?}");
+        assert!(
+            !with_target.met_target,
+            "4x4 image with requested target must not claim met_target=true (mode={mode:?})"
+        );
+
+        let without_target = optimize_pixels(
+            tiny.as_view(),
+            &OptimizeOptions {
+                mode,
+                target_ssimulacra2: None,
+                speed_preset: SpeedPreset::FastWire,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(without_target.ssimulacra2, None, "mode={mode:?}");
+        assert!(
+            without_target.met_target,
+            "4x4 image with target=None must report met_target=true (mode={mode:?})"
+        );
+    }
+}
+
+#[test]
+fn webp_muxer_rejects_vp8x_only_animated_and_short_riff_and_preserves_existing_metadata() {
+    // 1. riff_size < 4 (total_end < 12) rejected.
+    let short_riff = [b'R', b'I', b'F', b'F', 2, 0, 0, 0, b'W', b'E', b'B', b'P'];
+    assert!(matches!(
+        mux_webp_metadata(&short_riff, &WebpMetadata::default()),
+        Err(OxiimgError::WebpMux(_))
+    ));
+
+    // 2. VP8X-only container with no VP8 / VP8L image bitstream chunk rejected.
+    let mut vp8x_only = Vec::new();
+    vp8x_only.extend_from_slice(b"RIFF");
+    vp8x_only.extend_from_slice(&22u32.to_le_bytes()); // "WEBP"(4) + "VP8X"(4) + len(4) + payload(10)
+    vp8x_only.extend_from_slice(b"WEBP");
+    vp8x_only.extend_from_slice(b"VP8X");
+    vp8x_only.extend_from_slice(&10u32.to_le_bytes());
+    vp8x_only.extend_from_slice(&[0u8; 4]);
+    vp8x_only.extend_from_slice(&[15, 0, 0]); // width = 16
+    vp8x_only.extend_from_slice(&[15, 0, 0]); // height = 16
+    assert!(matches!(
+        mux_webp_metadata(
+            &vp8x_only,
+            &WebpMetadata {
+                exif: Some(b"II*\0\x08\0\0\0\0\0\0\0".to_vec()),
+                ..Default::default()
+            }
+        ),
+        Err(OxiimgError::WebpMux(_))
+    ));
+
+    // 3. Animated WebP (VP8X animation bit 0x02 + ANIM chunk) rejected.
+    let mut anim_webp = Vec::new();
+    let payload_len = 4 + 18 + 14; // WEBP + VP8X(8+10) + ANIM(8+6)
+    anim_webp.extend_from_slice(b"RIFF");
+    anim_webp.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    anim_webp.extend_from_slice(b"WEBP");
+    anim_webp.extend_from_slice(b"VP8X");
+    anim_webp.extend_from_slice(&10u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0x02, 0, 0, 0]); // animation bit set
+    anim_webp.extend_from_slice(&[15, 0, 0]);
+    anim_webp.extend_from_slice(&[15, 0, 0]);
+    anim_webp.extend_from_slice(b"ANIM");
+    anim_webp.extend_from_slice(&6u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0u8; 6]);
+    assert!(matches!(
+        mux_webp_metadata(&anim_webp, &WebpMetadata::default()),
+        Err(OxiimgError::WebpMux(_))
+    ));
+
+    // 4. Preserving existing ICCP when remuxing new EXIF.
+    let photo = synthetic_color_photo(32, 32);
+    let raw = WebpBackend
+        .encode_lossy(
+            photo.as_view(),
+            &WebpLossyParams {
+                quality: 80.0,
+                method: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let icc_payload = b"existing-icc-profile-bytes".to_vec();
+    let exif_payload = b"II*\0\x08\0\0\0\0\0\0\0".to_vec();
+
+    let with_icc = mux_webp_metadata(
+        &raw,
+        &WebpMetadata {
+            icc: Some(icc_payload.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let with_icc_and_exif = mux_webp_metadata(
+        &with_icc,
+        &WebpMetadata {
+            exif: Some(exif_payload.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let extracted = extract_webp_metadata(&with_icc_and_exif).unwrap();
+    assert_eq!(extracted.icc.as_deref(), Some(icc_payload.as_slice()));
+    assert_eq!(extracted.exif.as_deref(), Some(exif_payload.as_slice()));
+    let decoded = decode_to_rgb8(&with_icc_and_exif).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (32, 32));
+}
+
+#[test]
+fn webp_decoder_rejects_oversized_canvas_before_allocating() {
+    // Craft a minimal valid VP8X + dummy VP8L header declaring 40000x40000 (> MAX_IMAGE_DIMENSION).
+    let mut bomb = Vec::new();
+    let vp8x_chunk = 8 + 10;
+    let vp8l_chunk = 8 + 6; // 5 bytes + 1 pad
+    let riff_size = (4 + vp8x_chunk + vp8l_chunk) as u32;
+    bomb.extend_from_slice(b"RIFF");
+    bomb.extend_from_slice(&riff_size.to_le_bytes());
+    bomb.extend_from_slice(b"WEBP");
+    bomb.extend_from_slice(b"VP8X");
+    bomb.extend_from_slice(&10u32.to_le_bytes());
+    bomb.extend_from_slice(&[0u8; 4]);
+    let dim_minus_one: u32 = oxiimg::MAX_IMAGE_DIMENSION; // width = MAX + 1
+    bomb.extend_from_slice(&[
+        (dim_minus_one & 0xff) as u8,
+        ((dim_minus_one >> 8) & 0xff) as u8,
+        ((dim_minus_one >> 16) & 0xff) as u8,
+    ]);
+    bomb.extend_from_slice(&[15, 0, 0]);
+    bomb.extend_from_slice(b"VP8L");
+    bomb.extend_from_slice(&5u32.to_le_bytes());
+    bomb.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]);
+
+    assert!(matches!(
+        WebpBackend.decode(&bomb),
+        Err(OxiimgError::ResourceLimit(_))
+    ));
+
+    // Also verify ImageView::new rejects dimensions above MAX_IMAGE_DIMENSION.
+    assert!(matches!(
+        oxiimg::ImageView::new(
+            &[0u8; 16],
+            oxiimg::MAX_IMAGE_DIMENSION + 1,
+            1,
+            (oxiimg::MAX_IMAGE_DIMENSION as usize) + 1,
+            PixelFormat::Gray8
+        ),
+        Err(OxiimgError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn search_enforces_bounds_handles_non_monotonic_curve_and_picks_smallest_verified_bytes() {
+    // Reject out-of-range max_probes (> 6) and target_score (< 60.0 or > 99.0).
+    assert!(matches!(
+        search_quality(
+            &SearchConfig {
+                max_probes: 7,
+                ..Default::default()
+            },
+            |_| Ok((85.0, 100, ()))
+        ),
+        Err(OxiimgError::InvalidParameter {
+            name: "max_probes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        search_quality(
+            &SearchConfig {
+                target_score: 50.0,
+                ..Default::default()
+            },
+            |_| Ok((85.0, 100, ()))
+        ),
+        Err(OxiimgError::InvalidParameter {
+            name: "target_score",
+            ..
+        })
+    ));
+
+    // Non-monotonic curve + cache hit + smallest verified byte selection among multiple meeting probes.
+    let cfg = SearchConfig {
+        target_score: 80.5,
+        tolerance: 0.1,
+        q_min: 40,
+        q_max: 90,
+        max_probes: 6,
+    };
+    let mut eval_counts = std::collections::BTreeMap::<u8, usize>::new();
+    let res = search_quality(&cfg, |q| {
+        *eval_counts.entry(q).or_default() += 1;
+        // Non-monotonic dip in the middle, with two meeting regions where q=70 is smaller than q=66.
+        let (score, bytes) = match q {
+            66 => (82.0, 9000),
+            60..=65 => (76.0, 7000), // dip below target
+            67..=72 => (81.5, 6200), // meets target AND smaller bytes than q=66!
+            _ if q > 72 => (88.0, 12000),
+            _ => (68.0, 5000),
+        };
+        Ok((score, bytes, q))
+    })
+    .unwrap();
+
+    // Every probed quality must have been evaluated at most once (cache prevents duplicates).
+    assert!(eval_counts.values().all(|&c| c == 1));
+    assert!(res.met_target);
+    assert!(res.best.score >= 80.5);
+    assert!(res.probes_used <= 6);
+    // Verify `best` has the strictly smallest byte count among all target-meeting history entries.
+    let min_meeting_bytes = res
+        .history
+        .iter()
+        .filter(|&&(_, score, _)| score >= 80.5)
+        .map(|&(_, _, bytes)| bytes)
+        .min()
+        .unwrap();
+    assert_eq!(res.best.bytes_len, min_meeting_bytes);
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_enforces_max_input_bytes_subpixel_scale_and_duration_budget() {
+    let pdf_bytes = build_minimal_vector_pdf(2);
+
+    // 1. Enforce max_input_bytes before parsing.
+    let tiny_input_cap = oxiimg::PdfRenderOptions {
+        max_input_bytes: 32,
+        ..Default::default()
+    };
+    assert!(matches!(
+        oxiimg::optimize_pdf(&pdf_bytes, &tiny_input_cap),
+        Err(OxiimgError::ResourceLimit(_))
+    ));
+    assert!(matches!(
+        oxiimg::render_pdf_page(&pdf_bytes, 0, &tiny_input_cap),
+        Err(OxiimgError::ResourceLimit(_))
+    ));
+
+    // 2. Reject sub-pixel scale (pt_w=200, dpi=0.1 -> scaled_w = 0.277 < 1.0).
+    let subpixel_opts = oxiimg::PdfRenderOptions {
+        dpi: Some(0.1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        oxiimg::render_pdf_page(&pdf_bytes, 0, &subpixel_opts),
+        Err(OxiimgError::InvalidParameter { .. })
+    ));
+
+    // 3. Enforce cooperative max_total_duration budget.
+    let zero_budget = oxiimg::PdfRenderOptions {
+        dpi: Some(72.0),
+        max_total_duration: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    };
+    assert!(matches!(
+        oxiimg::optimize_pdf(&pdf_bytes, &zero_budget),
+        Err(OxiimgError::ResourceLimit(_))
+    ));
+}

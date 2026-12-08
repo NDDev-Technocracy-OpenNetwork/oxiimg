@@ -9,10 +9,13 @@ mod imp {
 
     use crate::error::AvifFfiError;
     use crate::types::{
-        AvifEncodeConfig, Cicp, ColorRange, DecodeLimits, DecodedAvif, ImageMetadata, PixelLayout,
-        RawImageView, YuvFormat,
+        AvifEncodeConfig, Cicp, ColorRange, DecodeLimits, DecodedAvif, ImageMetadata,
+        MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, PixelLayout, RawImageView, YuvFormat,
     };
 
+    // Note: Native C allocator OOM (`avif*Create` returning NULL) is checked by every guard
+    // constructor and mapped to `AvifFfiError::AllocationFailed`, though deterministic OOM
+    // injection is not feasible without replacing the global C allocator.
     struct AvifImageGuard(NonNull<sys::avifImage>);
 
     impl AvifImageGuard {
@@ -411,12 +414,17 @@ mod imp {
 
         let mut decoder = AvifDecoderGuard::new()?;
         {
+            // Keep libavif's header parser bounded by our hard global caps while enforcing
+            // caller-supplied `limits` deterministically right after header parse (before
+            // `avifDecoderNextImage` allocates pixel planes).
+            let hard_dim = limits.max_dimension.max(MAX_IMAGE_DIMENSION);
+            let hard_pixels = limits.max_pixels.max(MAX_IMAGE_PIXELS);
             let dec = decoder.as_mut();
             dec.codecChoice = sys::AVIF_CODEC_CHOICE_AOM;
             dec.maxThreads = effective_threads(0);
-            dec.imageDimensionLimit = limits.max_dimension;
+            dec.imageDimensionLimit = hard_dim;
             dec.imageSizeLimit =
-                u32::try_from(limits.max_pixels.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+                u32::try_from(hard_pixels.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
             dec.imageCountLimit = 1;
         }
 

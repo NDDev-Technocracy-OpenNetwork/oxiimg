@@ -9,6 +9,7 @@ const VP8X_FLAG_ICC: u8 = 0x20;
 const VP8X_FLAG_ALPHA: u8 = 0x10;
 const VP8X_FLAG_EXIF: u8 = 0x08;
 const VP8X_FLAG_XMP: u8 = 0x04;
+const VP8X_FLAG_ANIMATION: u8 = 0x02;
 
 /// Optional ICC, EXIF, and XMP metadata chunks stored in an Extended WebP container.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,6 +53,11 @@ fn parse_riff_chunks(bytes: &[u8]) -> Result<Vec<RiffChunk<'_>>, OxiimgError> {
     let total_end = riff_size
         .checked_add(8)
         .ok_or_else(|| OxiimgError::WebpMux("RIFF chunk size overflow".to_owned()))?;
+    if total_end < 12 {
+        return Err(OxiimgError::WebpMux(format!(
+            "invalid RIFF payload size: declared {riff_size} bytes (minimum 4)"
+        )));
+    }
     if total_end > bytes.len() {
         return Err(OxiimgError::WebpMux(format!(
             "truncated RIFF payload: header declares {total_end} bytes, input has {}",
@@ -102,19 +108,31 @@ fn parse_riff_chunks(bytes: &[u8]) -> Result<Vec<RiffChunk<'_>>, OxiimgError> {
 
 fn parse_canvas_info(chunks: &[RiffChunk<'_>]) -> Result<(u32, u32, bool), OxiimgError> {
     let mut has_alpha = chunks.iter().any(|c| &c.fourcc == b"ALPH");
+    let mut has_still_bitstream = false;
+    let mut dims: Option<(u32, u32)> = None;
 
     for chunk in chunks {
         match &chunk.fourcc {
+            b"ANIM" | b"ANMF" => {
+                return Err(OxiimgError::WebpMux(
+                    "animated WebP containers are not supported".to_owned(),
+                ));
+            }
             b"VP8X" => {
                 if chunk.payload.len() < 10 {
                     return Err(OxiimgError::WebpMux("invalid VP8X chunk length".to_owned()));
+                }
+                if (chunk.payload[0] & VP8X_FLAG_ANIMATION) != 0 {
+                    return Err(OxiimgError::WebpMux(
+                        "animated WebP containers are not supported".to_owned(),
+                    ));
                 }
                 if (chunk.payload[0] & VP8X_FLAG_ALPHA) != 0 {
                     has_alpha = true;
                 }
                 let width = read_u24_le(&chunk.payload[4..7]) + 1;
                 let height = read_u24_le(&chunk.payload[7..10]) + 1;
-                return Ok((width, height, has_alpha));
+                dims = Some((width, height));
             }
             b"VP8 " => {
                 if chunk.payload.len() < 10 {
@@ -131,7 +149,8 @@ fn parse_canvas_info(chunks: &[RiffChunk<'_>]) -> Result<(u32, u32, bool), Oxiim
                 let raw_h = u16::from_le_bytes([chunk.payload[8], chunk.payload[9]]);
                 let width = u32::from(raw_w & 0x3fff);
                 let height = u32::from(raw_h & 0x3fff);
-                return Ok((width, height, has_alpha));
+                has_still_bitstream = true;
+                dims.get_or_insert((width, height));
             }
             b"VP8L" => {
                 if chunk.payload.len() < 5 || chunk.payload[0] != 0x2f {
@@ -150,15 +169,28 @@ fn parse_canvas_info(chunks: &[RiffChunk<'_>]) -> Result<(u32, u32, bool), Oxiim
                 if ((bits >> 28) & 1) != 0 {
                     has_alpha = true;
                 }
-                return Ok((width, height, has_alpha));
+                has_still_bitstream = true;
+                dims.get_or_insert((width, height));
             }
             _ => {}
         }
     }
 
-    Err(OxiimgError::WebpMux(
-        "WebP container contains no VP8, VP8L, or VP8X image chunk".to_owned(),
-    ))
+    if !has_still_bitstream {
+        return Err(OxiimgError::WebpMux(
+            "WebP container contains no VP8 or VP8L image bitstream chunk".to_owned(),
+        ));
+    }
+
+    let (width, height) = dims.ok_or_else(|| {
+        OxiimgError::WebpMux("WebP container did not report valid canvas dimensions".to_owned())
+    })?;
+    if width == 0 || height == 0 {
+        return Err(OxiimgError::WebpMux(
+            "WebP canvas has zero dimensions".to_owned(),
+        ));
+    }
+    Ok((width, height, has_alpha))
 }
 
 fn read_u24_le(bytes: &[u8]) -> u32 {
@@ -189,33 +221,66 @@ fn write_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) -> Result<()
     Ok(())
 }
 
-/// Attaches optional `ICCP`, `EXIF`, and `XMP ` chunks to a valid WebP bitstream by upgrading
-/// it to the Extended WebP (`VP8X`) container format in pure safe Rust.
+/// Validates a still WebP container header and returns `(width, height, has_alpha)` without
+/// decoding pixel data.
 ///
-/// When `metadata` is empty, returns a copy of `webp_bytes` unchanged.
+/// Rejects truncated RIFF headers, animated WebP (`VP8X` animation bit / `ANIM` / `ANMF`),
+/// and containers missing a `VP8 ` or `VP8L` still bitstream chunk.
 ///
 /// # Errors
 ///
-/// Returns [`OxiimgError::WebpMux`] if `webp_bytes` is not a valid WebP RIFF container.
+/// Returns [`OxiimgError::WebpMux`] if `webp_bytes` is invalid or animated.
+pub fn inspect_webp_canvas(webp_bytes: &[u8]) -> Result<(u32, u32, bool), OxiimgError> {
+    let chunks = parse_riff_chunks(webp_bytes)?;
+    parse_canvas_info(&chunks)
+}
+
+/// Attaches optional `ICCP`, `EXIF`, and `XMP ` chunks to a valid still WebP bitstream by
+/// upgrading or rewriting it in the Extended WebP (`VP8X`) container format in pure safe Rust.
+///
+/// When remuxing an existing Extended WebP, any existing `ICCP`, `EXIF`, or `XMP ` chunk is
+/// preserved when the corresponding field in `metadata` is `None`, and replaced when passed as
+/// `Some(non_empty)`.
+///
+/// # Errors
+///
+/// Returns [`OxiimgError::WebpMux`] if `webp_bytes` is not a valid still WebP RIFF container
+/// containing a `VP8 ` or `VP8L` bitstream.
 pub fn mux_webp_metadata(
     webp_bytes: &[u8],
     metadata: &WebpMetadata,
 ) -> Result<Vec<u8>, OxiimgError> {
+    let chunks = parse_riff_chunks(webp_bytes)?;
+    let (width, height, has_alpha) = parse_canvas_info(&chunks)?;
+
     if metadata.is_empty() {
         return Ok(webp_bytes.to_vec());
     }
 
-    let chunks = parse_riff_chunks(webp_bytes)?;
-    let (width, height, has_alpha) = parse_canvas_info(&chunks)?;
-    if width == 0 || height == 0 {
-        return Err(OxiimgError::WebpMux(
-            "WebP canvas has zero dimensions".to_owned(),
-        ));
+    let mut existing_icc: Option<&[u8]> = None;
+    let mut existing_exif: Option<&[u8]> = None;
+    let mut existing_xmp: Option<&[u8]> = None;
+    for chunk in &chunks {
+        match &chunk.fourcc {
+            b"ICCP" if !chunk.payload.is_empty() => existing_icc = Some(chunk.payload),
+            b"EXIF" if !chunk.payload.is_empty() => existing_exif = Some(chunk.payload),
+            b"XMP " if !chunk.payload.is_empty() => existing_xmp = Some(chunk.payload),
+            _ => {}
+        }
     }
 
-    let icc = metadata.icc.as_deref().filter(|b| !b.is_empty());
-    let exif = metadata.exif.as_deref().filter(|b| !b.is_empty());
-    let xmp = metadata.xmp.as_deref().filter(|b| !b.is_empty());
+    let icc = match metadata.icc.as_deref() {
+        Some(b) if !b.is_empty() => Some(b),
+        _ => existing_icc,
+    };
+    let exif = match metadata.exif.as_deref() {
+        Some(b) if !b.is_empty() => Some(b),
+        _ => existing_exif,
+    };
+    let xmp = match metadata.xmp.as_deref() {
+        Some(b) if !b.is_empty() => Some(b),
+        _ => existing_xmp,
+    };
 
     let mut flags = 0u8;
     if icc.is_some() {

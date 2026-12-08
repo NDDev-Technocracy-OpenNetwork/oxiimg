@@ -1,7 +1,7 @@
 use ssimulacra2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
 
 use crate::error::OxiimgError;
-use crate::pixels::{ImageView, PixelFormat};
+use crate::pixels::{ImageView, PixelFormat, check_image_limits};
 
 /// Trait abstracting perceptual image quality scoring.
 ///
@@ -59,9 +59,13 @@ impl PerceptualScorer for Ssimulacra2Scorer {
 /// RGB and alpha distortions are measured consistently.
 fn view_to_srgb_f32(view: ImageView<'_>) -> Result<Rgb, OxiimgError> {
     const INV_255: f32 = 1.0 / 255.0;
+    check_image_limits(view.width(), view.height())?;
     let width = view.width() as usize;
     let height = view.height() as usize;
-    let mut data = Vec::with_capacity(width * height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| OxiimgError::ResourceLimit("pixel count overflow".to_owned()))?;
+    let mut data = Vec::with_capacity(pixel_count);
 
     match view.format() {
         PixelFormat::Gray8 => {

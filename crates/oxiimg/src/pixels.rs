@@ -5,6 +5,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OxiimgError;
 
+/// Maximum width or height accepted by core image views, buffers, and decoders.
+pub const MAX_IMAGE_DIMENSION: u32 = oxiimg_avif_ffi::MAX_IMAGE_DIMENSION;
+
+/// Maximum pixel count (`width * height`) accepted by core image views, buffers, and decoders.
+pub const MAX_IMAGE_PIXELS: u64 = oxiimg_avif_ffi::MAX_IMAGE_PIXELS;
+
+pub(crate) fn check_image_limits(width: u32, height: u32) -> Result<(), OxiimgError> {
+    if width == 0 || height == 0 {
+        return Err(OxiimgError::InvalidDimensions { width, height });
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || pixels > MAX_IMAGE_PIXELS {
+        return Err(OxiimgError::ResourceLimit(format!(
+            "image dimensions {width}x{height} ({pixels} px) exceed limit (max dimension {MAX_IMAGE_DIMENSION}, max pixels {MAX_IMAGE_PIXELS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Pixel channel layout for borrowed and owned 8-bit image buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,9 +83,7 @@ impl<'a> ImageView<'a> {
         stride: usize,
         format: PixelFormat,
     ) -> Result<Self, OxiimgError> {
-        if width == 0 || height == 0 {
-            return Err(OxiimgError::InvalidDimensions { width, height });
-        }
+        check_image_limits(width, height)?;
         let min_stride = (width as usize)
             .checked_mul(format.bytes_per_pixel())
             .ok_or(OxiimgError::InvalidStride {
@@ -232,8 +249,8 @@ impl<'a> ImageView<'a> {
     /// Converts this view into a tightly packed [`PixelFormat::Rgb8`] buffer.
     #[must_use]
     pub fn to_rgb8_buffer(&self) -> PixelBuffer {
-        let pixel_count = (self.width as usize) * (self.height as usize);
-        let mut out = Vec::with_capacity(pixel_count * 3);
+        let pixel_count = (self.width as usize).saturating_mul(self.height as usize);
+        let mut out = Vec::with_capacity(pixel_count.saturating_mul(3));
         match self.format {
             PixelFormat::Rgb8 => {
                 for y in 0..self.height {
@@ -266,8 +283,8 @@ impl<'a> ImageView<'a> {
     /// Converts this view into a tightly packed [`PixelFormat::Rgba8`] buffer.
     #[must_use]
     pub fn to_rgba8_buffer(&self) -> PixelBuffer {
-        let pixel_count = (self.width as usize) * (self.height as usize);
-        let mut out = Vec::with_capacity(pixel_count * 4);
+        let pixel_count = (self.width as usize).saturating_mul(self.height as usize);
+        let mut out = Vec::with_capacity(pixel_count.saturating_mul(4));
         match self.format {
             PixelFormat::Rgba8 => {
                 for y in 0..self.height {
@@ -300,7 +317,7 @@ impl<'a> ImageView<'a> {
     /// Converts this view into a tightly packed [`PixelFormat::Gray8`] buffer using BT.709 luma.
     #[must_use]
     pub fn to_gray8_buffer(&self) -> PixelBuffer {
-        let pixel_count = (self.width as usize) * (self.height as usize);
+        let pixel_count = (self.width as usize).saturating_mul(self.height as usize);
         let mut out = Vec::with_capacity(pixel_count);
         match self.format {
             PixelFormat::Gray8 => {
@@ -593,9 +610,7 @@ impl PixelBuffer {
         height: u32,
         format: PixelFormat,
     ) -> Result<Self, OxiimgError> {
-        if width == 0 || height == 0 {
-            return Err(OxiimgError::InvalidDimensions { width, height });
-        }
+        check_image_limits(width, height)?;
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(format.bytes_per_pixel()))

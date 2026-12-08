@@ -335,6 +335,16 @@ fn main() -> Result<()> {
                 },
             };
             let dual = encode_dual(decoded.as_view(), &opts)?;
+            if let Some(parent) = avif.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            if let Some(parent) = webp.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
             fs::write(&avif, &dual.avif.bytes)
                 .with_context(|| format!("failed to write {}", avif.display()))?;
             fs::write(&webp, &dual.webp.bytes)

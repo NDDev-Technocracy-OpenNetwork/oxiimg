@@ -1,10 +1,17 @@
 //! Optional pure-Rust PDF page rendering and optimization powered by `hayro`.
 //!
-//! Rasterization is strictly explicit opt-in and enforces caller-configured page count and
-//! per-page pixel limits before allocating raster buffers.
+//! Rasterization is strictly explicit opt-in and enforces caller-configured input-byte,
+//! page-count, per-page pixel, and cumulative wall-clock duration limits before rasterizing each
+//! page.
+//!
+//! **Cooperative rendering limit note:** Single-page interpretation and CPU rasterization inside
+//! `hayro::render` is non-preemptable in-process. `max_total_duration` is checked cooperatively
+//! between pages. When processing untrusted or potentially hostile PDFs, combine these caps with
+//! OS process memory limits and external process timeouts.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -18,6 +25,9 @@ use crate::pipeline::{
 };
 use crate::pixels::{PixelBuffer, PixelFormat};
 
+/// Default maximum input PDF byte length accepted (`128 MiB`).
+pub const DEFAULT_MAX_PDF_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
 /// Options controlling PDF page rasterization and image optimization.
 #[derive(Debug, Clone)]
 pub struct PdfRenderOptions {
@@ -27,10 +37,15 @@ pub struct PdfRenderOptions {
     pub target_long_edge_px: Option<u32>,
     /// Optional 0-based inclusive page index range (`None` renders every page).
     pub page_range: Option<RangeInclusive<usize>>,
-    /// Maximum number of pages permitted in one call (OOM and timeout guard; default `500`).
+    /// Maximum input PDF size in bytes accepted before parsing (default `128 MiB`).
+    pub max_input_bytes: usize,
+    /// Maximum number of pages permitted in one call (default `500`).
     pub max_pages: usize,
     /// Maximum rendered pixels (`width * height`) allowed per page (default `64_000_000`).
     pub max_pixels_per_page: u64,
+    /// Optional cumulative wall-clock budget checked cooperatively before each page in
+    /// [`optimize_pdf`].
+    pub max_total_duration: Option<Duration>,
     /// Image optimization options applied to each rendered page.
     pub optimize: OptimizeOptions,
     /// Optional fast-paint preview generation for each page.
@@ -43,8 +58,10 @@ impl Default for PdfRenderOptions {
             dpi: Some(150.0),
             target_long_edge_px: None,
             page_range: None,
+            max_input_bytes: DEFAULT_MAX_PDF_INPUT_BYTES,
             max_pages: 500,
             max_pixels_per_page: 64_000_000,
+            max_total_duration: None,
             optimize: OptimizeOptions::default(),
             preview: None,
         }
@@ -63,19 +80,23 @@ pub struct PdfPageResult {
 }
 
 /// Explicitly renders a single 0-based page from `pdf_bytes` into a packed [`PixelBuffer`]
-/// (`Rgb8` on opaque white background), enforcing [`PdfRenderOptions::max_pixels_per_page`].
+/// (`Rgb8` on opaque white background), enforcing [`PdfRenderOptions::max_input_bytes`] and
+/// [`PdfRenderOptions::max_pixels_per_page`].
+///
+/// Single-page rendering inside `hayro::render` is non-preemptable in-process; bound untrusted
+/// PDFs with OS process limits and timeouts in addition to these options.
 ///
 /// # Errors
 ///
-/// Returns [`OxiimgError`] if parsing fails, `page_index` is out of range, or resource limits
-/// are exceeded.
+/// Returns [`OxiimgError`] if parsing fails, `page_index` is out of range, scaled page
+/// dimensions truncate below `1x1` pixel, or resource limits are exceeded.
 pub fn render_pdf_page(
     pdf_bytes: &[u8],
     page_index: usize,
     opts: &PdfRenderOptions,
 ) -> Result<PixelBuffer, OxiimgError> {
     validate_pdf_options(opts)?;
-    let pdf = load_pdf(pdf_bytes)?;
+    let pdf = load_pdf(pdf_bytes, opts.max_input_bytes)?;
     let pages = pdf.pages();
     let page = pages.get(page_index).ok_or_else(|| {
         OxiimgError::Pdf(format!(
@@ -90,16 +111,22 @@ pub fn render_pdf_page(
 
 /// Renders and optimizes selected pages of a PDF document using `hayro` and `oxiimg`.
 ///
+/// Enforces [`PdfRenderOptions::max_input_bytes`], [`PdfRenderOptions::max_pages`],
+/// [`PdfRenderOptions::max_pixels_per_page`], and cooperative [`PdfRenderOptions::max_total_duration`]
+/// checks before each page. Single-page rendering inside `hayro::render` is non-preemptable
+/// in-process; bound untrusted PDFs with OS process limits and timeouts as well.
+///
 /// # Errors
 ///
-/// Returns [`OxiimgError`] if parsing fails, page count exceeds [`PdfRenderOptions::max_pages`],
-/// any page exceeds [`PdfRenderOptions::max_pixels_per_page`], or optimization fails.
+/// Returns [`OxiimgError`] if parsing fails, input size/page count/pixel/duration caps are
+/// exceeded, scaled page dimensions truncate below `1x1`, or optimization fails.
 pub fn optimize_pdf(
     pdf_bytes: &[u8],
     opts: &PdfRenderOptions,
 ) -> Result<Vec<PdfPageResult>, OxiimgError> {
     validate_pdf_options(opts)?;
-    let pdf = load_pdf(pdf_bytes)?;
+    let started = Instant::now();
+    let pdf = load_pdf(pdf_bytes, opts.max_input_bytes)?;
     let pages = pdf.pages();
     if pages.is_empty() {
         return Err(OxiimgError::Pdf("PDF document has zero pages".to_owned()));
@@ -131,6 +158,13 @@ pub fn optimize_pdf(
     let cache = RenderCache::new();
     let mut results = Vec::with_capacity(indices.len());
     for page_index in indices {
+        if let Some(limit) = opts.max_total_duration
+            && started.elapsed() >= limit
+        {
+            return Err(OxiimgError::ResourceLimit(format!(
+                "PDF processing exceeded max_total_duration ({limit:?}) before page {page_index}"
+            )));
+        }
         let buffer = render_single_page(&pages[page_index], &cache, opts)?;
         let view = buffer.as_view();
         let optimized = optimize_pixels(view, &opts.optimize)?;
@@ -148,6 +182,12 @@ pub fn optimize_pdf(
 }
 
 fn validate_pdf_options(opts: &PdfRenderOptions) -> Result<(), OxiimgError> {
+    if opts.max_input_bytes == 0 {
+        return Err(OxiimgError::InvalidParameter {
+            name: "max_input_bytes",
+            detail: "max_input_bytes must be non-zero".to_owned(),
+        });
+    }
     if opts.max_pages == 0 {
         return Err(OxiimgError::InvalidParameter {
             name: "max_pages",
@@ -177,9 +217,15 @@ fn validate_pdf_options(opts: &PdfRenderOptions) -> Result<(), OxiimgError> {
     Ok(())
 }
 
-fn load_pdf(pdf_bytes: &[u8]) -> Result<Pdf, OxiimgError> {
+fn load_pdf(pdf_bytes: &[u8], max_input_bytes: usize) -> Result<Pdf, OxiimgError> {
     if pdf_bytes.is_empty() {
         return Err(OxiimgError::Pdf("PDF input is empty".to_owned()));
+    }
+    if pdf_bytes.len() > max_input_bytes {
+        return Err(OxiimgError::ResourceLimit(format!(
+            "PDF input size {} bytes exceeds max_input_bytes ({max_input_bytes})",
+            pdf_bytes.len()
+        )));
     }
     Pdf::new(Arc::new(pdf_bytes.to_vec()))
         .map_err(|err| OxiimgError::Pdf(format!("failed to parse PDF: {err:?}")))
@@ -203,8 +249,19 @@ fn render_single_page<'a>(
         opts.dpi.unwrap_or(150.0) / 72.0
     };
 
-    let target_w = (pt_w * scale).floor().max(1.0) as u64;
-    let target_h = (pt_h * scale).floor().max(1.0) as u64;
+    let scaled_w = pt_w * scale;
+    let scaled_h = pt_h * scale;
+    if !scaled_w.is_finite() || !scaled_h.is_finite() || scaled_w < 1.0 || scaled_h < 1.0 {
+        return Err(OxiimgError::InvalidParameter {
+            name: "dpi/target_long_edge_px",
+            detail: format!(
+                "scaled PDF page dimensions {scaled_w:.3}x{scaled_h:.3} px truncate below 1x1"
+            ),
+        });
+    }
+
+    let target_w = scaled_w.floor() as u64;
+    let target_h = scaled_h.floor() as u64;
     let target_pixels = target_w.saturating_mul(target_h);
     if target_w > u64::from(u16::MAX)
         || target_h > u64::from(u16::MAX)
@@ -240,7 +297,11 @@ fn render_single_page<'a>(
     // Background is opaque WHITE so every rendered pixel has alpha == 255 and premultiplied RGB
     // matches straight RGB directly.
     let rgba = pixmap.data_as_u8_slice();
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    let mut rgb = Vec::with_capacity(
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3),
+    );
     for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[px[0], px[1], px[2]]);
     }

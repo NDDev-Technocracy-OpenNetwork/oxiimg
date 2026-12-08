@@ -12,7 +12,8 @@ grayscale and color images route to `2x2` tiled AVIF (`libaom` with `tune=iq`).
 - **Adaptive content routing (`EncodeMode::Auto`):** Single-pass classifier separating near-bilevel
   scans and line art from continuous-tone grayscale and color imagery.
 - **Perceptual SSIMULACRA2 rate control:** Bounded interpolated quality search targeting a minimum
-  SSIMULACRA2 score in 4 to 6 probes, picking the smallest verified byte output.
+  SSIMULACRA2 score (`60.0..=99.0`) in up to 6 probes (default 4), picking the smallest verified
+  byte output.
 - **High-control AVIF (`libavif` + `libaom`):** Explicit `2x2` tiling for fast multi-core decode,
   `tune=iq` and `tune=ssimulacra2`, 8-bit and 10-bit `YUV400`/`YUV420`/`YUV422`/`YUV444`, alpha
   quality control, and ICC/EXIF/XMP/CICP metadata.
@@ -23,8 +24,8 @@ grayscale and color images route to `2x2` tiled AVIF (`libaom` with `tune=iq`).
   and `Gray8View` seam, concurrent `encode_dual` (AVIF + WebP from one lossless decode), and fast
   `<= 480px` WebP preview generation.
 - **Optional pure-Rust PDF pipeline (`pdf` feature):** Permissive Apache-2.0/MIT page rendering
-  powered by `hayro` with strict page-count and per-page pixel limits. Core builds carry zero PDF
-  dependencies.
+  powered by `hayro` with explicit input-byte, page-count, per-page pixel, and total-duration
+  limits. Core builds carry zero PDF dependencies.
 
 ## Quickstart
 
@@ -100,6 +101,23 @@ bounds checks, and dedicated unit tests. See [ADR-0001](docs/decisions/0001-isol
 
 Tested on Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`). Building
 `libaom` on `x86_64` requires `cmake` and `nasm`.
+
+### Windows MSVC linker note
+
+Upstream `libaom-sys 0.18.1` compiles with `/MT` (`LIBCMT`) on Windows MSVC and `libavif-sys 0.18.0`
+defaults to `/MDd` (`MSVCRTD`) in debug profiles, while Rust links `/MD` (`MSVCRT`). All native
+allocations are freed strictly by their owning library (`libaom`, `libavif`, `libwebp`, or Rust),
+so no allocation crosses CRT heaps, but MSVC emits `LNK4098` under `-D warnings` or
+`CARGO_BUILD_WARNINGS=deny`. Downstream Windows MSVC projects that deny warnings can add to
+`.cargo/config.toml`:
+
+```toml
+[target.'cfg(target_env = "msvc")']
+rustflags = [
+  "-C", "link-arg=/NODEFAULTLIB:LIBCMT",
+  "-C", "link-arg=/NODEFAULTLIB:MSVCRTD",
+]
+```
 
 ## Development checks
 

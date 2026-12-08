@@ -107,8 +107,8 @@ fn cli_optimize_dual_inspect_and_pdf_end_to_end() {
     assert!(out_prev.exists());
 
     // 3. `oxiimg dual --json`
-    let dual_avif = dir.path().join("dual.avif");
-    let dual_webp = dir.path().join("dual.webp");
+    let dual_avif = dir.path().join("nested/avif/dual.avif");
+    let dual_webp = dir.path().join("nested/webp/dual.webp");
     let dual_out = Command::new(bin)
         .args([
             "dual",

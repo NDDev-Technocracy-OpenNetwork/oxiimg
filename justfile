@@ -35,7 +35,7 @@ verify: check test build
     DOCS_RS=1 RUSTDOCFLAGS="--cfg docsrs" cargo doc --workspace --locked --no-deps --all-features
     cargo package --locked --list -p oxiimg-avif-ffi
     cargo package --locked --list -p oxiimg
+    rm -f target/package/oxiimg-avif-ffi-*.crate target/package/oxiimg-*.crate
     cargo package --locked --no-verify --exclude-lockfile -p oxiimg-avif-ffi
     cargo package --locked --no-verify --exclude-lockfile -p oxiimg
-    test "$(wc -c < target/package/oxiimg-avif-ffi-0.1.0.crate)" -lt 10485760
-    test "$(wc -c < target/package/oxiimg-0.1.0.crate)" -lt 10485760
+    for crate in target/package/oxiimg-avif-ffi-*.crate target/package/oxiimg-*.crate; do test -f "$crate" && test "$(wc -c < "$crate")" -lt 10485760 || exit 1; done

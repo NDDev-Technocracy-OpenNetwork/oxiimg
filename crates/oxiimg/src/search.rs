@@ -13,7 +13,7 @@ pub struct SearchConfig {
     pub q_min: u8,
     /// Upper quality bound (`0..=100`).
     pub q_max: u8,
-    /// Maximum number of encoder probes to run (`1..=16`).
+    /// Maximum number of encoder probes to run (`1..=6`, default `4`).
     pub max_probes: usize,
 }
 
@@ -36,11 +36,11 @@ impl SearchConfig {
     ///
     /// Returns [`OxiimgError::InvalidParameter`] if parameters are invalid.
     pub fn validate(&self) -> Result<(), OxiimgError> {
-        if !self.target_score.is_finite() || !(10.0..=99.5).contains(&self.target_score) {
+        if !self.target_score.is_finite() || !(60.0..=99.0).contains(&self.target_score) {
             return Err(OxiimgError::InvalidParameter {
                 name: "target_score",
                 detail: format!(
-                    "{} must be finite and within 10.0..=99.5",
+                    "{} must be finite and within 60.0..=99.0",
                     self.target_score
                 ),
             });
@@ -57,10 +57,10 @@ impl SearchConfig {
                 detail: format!("invalid quality range {}..={}", self.q_min, self.q_max),
             });
         }
-        if self.max_probes == 0 || self.max_probes > 16 {
+        if self.max_probes == 0 || self.max_probes > 6 {
             return Err(OxiimgError::InvalidParameter {
                 name: "max_probes",
-                detail: format!("{} must be within 1..=16", self.max_probes),
+                detail: format!("{} must be within 1..=6", self.max_probes),
             });
         }
         Ok(())

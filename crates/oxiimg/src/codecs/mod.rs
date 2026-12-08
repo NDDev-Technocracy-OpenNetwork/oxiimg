@@ -10,7 +10,9 @@ pub use crate::codecs::decode::{decode_image, decode_to_rgb8, decode_to_rgba8};
 pub use crate::codecs::webp::{
     WebpBackend, WebpLosslessParams, WebpLossyParams, quantize_luma_palette,
 };
-pub use crate::codecs::webp_mux::{WebpMetadata, extract_webp_metadata, mux_webp_metadata};
+pub use crate::codecs::webp_mux::{
+    WebpMetadata, extract_webp_metadata, inspect_webp_canvas, mux_webp_metadata,
+};
 
 use crate::error::OxiimgError;
 use crate::pixels::{ImageView, PixelBuffer};

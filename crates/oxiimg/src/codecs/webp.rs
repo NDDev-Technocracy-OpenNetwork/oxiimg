@@ -3,9 +3,9 @@ use std::borrow::Cow;
 use webp::{Decoder, Encoder, PixelLayout, WebPConfig};
 
 use crate::codecs::WebpCodec;
-use crate::codecs::webp_mux::{WebpMetadata, mux_webp_metadata};
+use crate::codecs::webp_mux::{WebpMetadata, inspect_webp_canvas, mux_webp_metadata};
 use crate::error::OxiimgError;
-use crate::pixels::{ImageView, PixelBuffer, PixelFormat, rgb_to_luma};
+use crate::pixels::{ImageView, PixelBuffer, PixelFormat, check_image_limits, rgb_to_luma};
 
 /// Parameters for lossy WebP encoding (`sharp_yuv`, never palette-quantized).
 #[derive(Debug, Clone)]
@@ -136,6 +136,8 @@ impl WebpCodec for WebpBackend {
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<PixelBuffer, OxiimgError> {
+        let (canvas_w, canvas_h, _) = inspect_webp_canvas(bytes)?;
+        check_image_limits(canvas_w, canvas_h)?;
         let decoded = Decoder::new(bytes)
             .decode()
             .ok_or_else(|| OxiimgError::Webp("failed to decode WebP image".to_owned()))?;
@@ -184,7 +186,13 @@ pub fn quantize_luma_palette(view: ImageView<'_>, bits: u8) -> Result<PixelBuffe
 
     let width = view.width();
     let height = view.height();
-    let pixel_count = (width as usize) * (height as usize);
+    check_image_limits(width, height)?;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| OxiimgError::ResourceLimit("pixel count overflow".to_owned()))?;
+    let rgb_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| OxiimgError::ResourceLimit("RGB buffer size overflow".to_owned()))?;
     let mut hist = [0u64; 256];
     let mut lumas = Vec::with_capacity(pixel_count);
 
@@ -253,7 +261,7 @@ pub fn quantize_luma_palette(view: ImageView<'_>, bits: u8) -> Result<PixelBuffe
         *out = best;
     }
 
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    let mut rgb = Vec::with_capacity(rgb_len);
     for luma in lumas {
         let q = lut[usize::from(luma)];
         rgb.extend_from_slice(&[q, q, q]);

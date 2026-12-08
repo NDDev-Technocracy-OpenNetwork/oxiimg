@@ -194,7 +194,9 @@ pub struct OptimizeResult {
     pub palette_bits: Option<u8>,
     /// Measured SSIMULACRA2 score when scoring was performed.
     pub ssimulacra2: Option<f64>,
-    /// True when the result met `target_ssimulacra2` (or no target was requested).
+    /// True when the measured SSIMULACRA2 score met `target_ssimulacra2`, or when no target was
+    /// requested (`target_ssimulacra2 == None`). Returns `false` when a target was requested on an
+    /// input smaller than `8x8` pixels where SSIMULACRA2 cannot be computed.
     pub met_target: bool,
     /// Number of encoder probes executed.
     pub probes_used: usize,
@@ -307,7 +309,7 @@ pub fn optimize_pixels_with_backends(
         EncodeMode::Auto => {
             if stats.class == ContentClass::NearBilevel && !stats.has_alpha {
                 let palette_res = encode_palette_ladder(view, stats.class, opts, webp, scorer)?;
-                if palette_res.met_target || opts.target_ssimulacra2.is_none() {
+                if palette_res.met_target || opts.target_ssimulacra2.is_none() || !can_score(view) {
                     return Ok(palette_res);
                 }
                 let avif_res =
@@ -480,21 +482,35 @@ fn encode_palette_ladder(
     let target = opts.target_ssimulacra2;
     let scorable = can_score(view);
 
+    if target.is_none() || !scorable {
+        let quantized = quantize_luma_palette(view, 1)?;
+        let encoded = webp.encode_lossless(quantized.as_view(), &lossless_params)?;
+        return Ok(OptimizeResult {
+            bytes: encoded,
+            format: OutputFormat::Webp,
+            content_class,
+            width: view.width(),
+            height: view.height(),
+            quality: None,
+            palette_bits: Some(1),
+            ssimulacra2: None,
+            met_target: target.is_none(),
+            probes_used: 1,
+        });
+    }
+
     let mut best: Option<OptimizeResult> = None;
 
     for (idx, bits) in [1u8, 2u8, 3u8].into_iter().enumerate() {
         let probes_used = idx + 1;
         let quantized = quantize_luma_palette(view, bits)?;
         let encoded = webp.encode_lossless(quantized.as_view(), &lossless_params)?;
-        let score = if scorable {
-            let decoded = webp.decode(&encoded)?;
-            Some(scorer.score(view, decoded.as_view())?)
-        } else {
-            None
-        };
+        let decoded = webp.decode(&encoded)?;
+        let score = Some(scorer.score(view, decoded.as_view())?);
         let met_target = match (target, score) {
             (Some(t), Some(s)) => s >= t,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
 
         let candidate = OptimizeResult {
@@ -570,7 +586,8 @@ fn encode_avif_lane(
         };
         let met_target = match (opts.target_ssimulacra2, score) {
             (Some(t), Some(s)) => s >= t,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
         return Ok(OptimizeResult {
             bytes,
@@ -627,7 +644,7 @@ fn encode_avif_lane(
         quality: Some(base_params.quality),
         palette_bits: None,
         ssimulacra2: None,
-        met_target: true,
+        met_target: opts.target_ssimulacra2.is_none(),
         probes_used: 1,
     })
 }
@@ -659,7 +676,8 @@ fn encode_webp_lossy_lane(
         };
         let met_target = match (opts.target_ssimulacra2, score) {
             (Some(t), Some(s)) => s >= t,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
         return Ok(OptimizeResult {
             bytes,
@@ -718,7 +736,7 @@ fn encode_webp_lossy_lane(
         quality: Some(base_params.quality as u8),
         palette_bits: None,
         ssimulacra2: None,
-        met_target: true,
+        met_target: opts.target_ssimulacra2.is_none(),
         probes_used: 1,
     })
 }
