@@ -1,0 +1,11 @@
+# Upstream `libaom-sys` builds with `/MT` (`LIBCMT`) on Windows MSVC and
+# `libavif-sys` defaults to `/MDd` (`MSVCRTD`) in debug profiles, while Rust
+# links `/MD` (`MSVCRT`). Exclude the conflicting CRT defaultlibs so MSVC
+# links cleanly against Rust's dynamic release CRT without LNK4098 warnings.
+[target.'cfg(target_env = "msvc")']
+rustflags = [
+  "-C",
+  "link-arg=/NODEFAULTLIB:LIBCMT",
+  "-C",
+  "link-arg=/NODEFAULTLIB:MSVCRTD",
+]
