@@ -1,0 +1,54 @@
+[package]
+name = "oxiimg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Perceptual AVIF and WebP optimizer for images and PDF pages, built by NDDev (https://nddev.ai)."
+readme = "../../README.md"
+keywords = ["avif", "webp", "image-optimization", "pdf", "ssimulacra2"]
+categories = [
+  "multimedia::images",
+  "multimedia::encoding",
+  "compression",
+  "command-line-utilities",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["cli"]
+cli = ["dep:anyhow", "dep:clap", "dep:serde_json", "dep:tracing-subscriber"]
+pdf = ["dep:hayro"]
+
+[[bin]]
+name = "oxiimg"
+path = "src/bin/oxiimg.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+fast_image_resize = { workspace = true }
+hayro = { workspace = true, optional = true }
+image = { workspace = true }
+oxiimg-avif-ffi = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+ssimulacra2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+webp = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
