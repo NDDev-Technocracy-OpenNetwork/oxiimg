@@ -1,0 +1,12 @@
+oxiimg
+Copyright 2026 Danil Silantyev, NDDev
+https://nddev.ai
+Source: https://github.com/NDDev-Technocracy-OpenNetwork/oxiimg
+
+This product includes software developed at NDDev (https://nddev.ai).
+
+Third-party codec libraries and bindings retain their respective licenses,
+copyright notices, and patent grants, including:
+- libavif and libavif-sys (BSD-2-Clause)
+- libaom and libaom-sys (BSD-2-Clause and Alliance for Open Media Patent License 1.0)
+- libwebp, libwebp-sys, and webp (BSD-3-Clause with WebM Patent Grant / MIT OR Apache-2.0)
