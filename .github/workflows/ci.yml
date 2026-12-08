@@ -29,7 +29,7 @@ jobs:
           managed: false
           toolchains: rust
           rust-components: rustfmt
-          tools: cargo-deny,cargo-shear
+          tools: cargo-deny@0.22.2,cargo-shear@1.14.1
       - name: Run source checks and docs.rs rustdoc
         id: project
         shell: bash
@@ -65,7 +65,7 @@ jobs:
           managed: false
           toolchains: rust
           rust-components: rustfmt,clippy
-          tools: cargo-deny,cargo-nextest,cargo-shear
+          tools: cargo-deny@0.22.2,cargo-nextest@0.9.152,cargo-shear@1.14.1
       - name: Install NASM on x86_64 Linux
         if: runner.os == 'Linux' && runner.arch == 'X64'
         shell: bash
