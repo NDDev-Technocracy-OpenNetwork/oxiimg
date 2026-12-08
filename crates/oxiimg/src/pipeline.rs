@@ -12,7 +12,7 @@ use crate::codecs::{
     WebpLossyParams, WebpMetadata, decode_image, quantize_luma_palette,
 };
 use crate::error::OxiimgError;
-use crate::metric::{PerceptualScorer, Ssimulacra2Scorer};
+use crate::metric::{PerceptualScorer, PreparedReference, Ssimulacra2Scorer};
 use crate::pixels::{ImageView, PixelBuffer, PixelFormat};
 use crate::search::{SearchConfig, search_quality};
 
@@ -295,6 +295,17 @@ pub fn optimize_pixels_with_backends(
     webp: &dyn WebpCodec,
     scorer: &dyn PerceptualScorer,
 ) -> Result<OptimizeResult, OxiimgError> {
+    optimize_pixels_internal(view, opts, avif, webp, scorer, None)
+}
+
+fn optimize_pixels_internal(
+    view: ImageView<'_>,
+    opts: &OptimizeOptions,
+    avif: &dyn AvifCodec,
+    webp: &dyn WebpCodec,
+    scorer: &dyn PerceptualScorer,
+    prepared: Option<&dyn PreparedReference>,
+) -> Result<OptimizeResult, OxiimgError> {
     let stats = classify_image(view);
     debug!(
         width = view.width(),
@@ -308,12 +319,27 @@ pub fn optimize_pixels_with_backends(
     match opts.mode {
         EncodeMode::Auto => {
             if stats.class == ContentClass::NearBilevel && !stats.has_alpha {
-                let palette_res = encode_palette_ladder(view, stats.class, opts, webp, scorer)?;
+                let owned_prepared =
+                    if prepared.is_none() && opts.target_ssimulacra2.is_some() && can_score(view) {
+                        Some(scorer.prepare_reference(view)?)
+                    } else {
+                        None
+                    };
+                let active_prepared = prepared.or(owned_prepared.as_deref());
+                let palette_res =
+                    encode_palette_ladder(view, stats.class, opts, webp, scorer, active_prepared)?;
                 if palette_res.met_target || opts.target_ssimulacra2.is_none() || !can_score(view) {
                     return Ok(palette_res);
                 }
-                let avif_res =
-                    encode_avif_lane(view, stats.class, stats.has_alpha, opts, avif, scorer)?;
+                let avif_res = encode_avif_lane(
+                    view,
+                    stats.class,
+                    stats.has_alpha,
+                    opts,
+                    avif,
+                    scorer,
+                    active_prepared,
+                )?;
                 if avif_res.met_target {
                     return Ok(avif_res);
                 }
@@ -325,15 +351,31 @@ pub fn optimize_pixels_with_backends(
                     Ok(palette_res)
                 }
             } else {
-                encode_avif_lane(view, stats.class, stats.has_alpha, opts, avif, scorer)
+                encode_avif_lane(
+                    view,
+                    stats.class,
+                    stats.has_alpha,
+                    opts,
+                    avif,
+                    scorer,
+                    prepared,
+                )
             }
         }
-        EncodeMode::Avif => {
-            encode_avif_lane(view, stats.class, stats.has_alpha, opts, avif, scorer)
+        EncodeMode::Avif => encode_avif_lane(
+            view,
+            stats.class,
+            stats.has_alpha,
+            opts,
+            avif,
+            scorer,
+            prepared,
+        ),
+        EncodeMode::WebpLossy => {
+            encode_webp_lossy_lane(view, stats.class, opts, webp, scorer, prepared)
         }
-        EncodeMode::WebpLossy => encode_webp_lossy_lane(view, stats.class, opts, webp, scorer),
         EncodeMode::WebpLosslessPalette => {
-            encode_palette_ladder(view, stats.class, opts, webp, scorer)
+            encode_palette_ladder(view, stats.class, opts, webp, scorer, prepared)
         }
     }
 }
@@ -366,9 +408,36 @@ pub fn encode_dual(
         webp_opts.mode = EncodeMode::WebpLossy;
     }
 
+    let need_scoring = can_score(view)
+        && (avif_opts.target_ssimulacra2.is_some() || webp_opts.target_ssimulacra2.is_some());
+    let prepared = if need_scoring {
+        Some(Ssimulacra2Scorer.prepare_reference(view)?)
+    } else {
+        None
+    };
+    let prepared_ref = prepared.as_deref();
+
     let (avif_res, webp_res) = rayon::join(
-        || optimize_pixels(view, &avif_opts),
-        || optimize_pixels(view, &webp_opts),
+        || {
+            optimize_pixels_internal(
+                view,
+                &avif_opts,
+                &AvifBackend,
+                &WebpBackend,
+                &Ssimulacra2Scorer,
+                prepared_ref,
+            )
+        },
+        || {
+            optimize_pixels_internal(
+                view,
+                &webp_opts,
+                &AvifBackend,
+                &WebpBackend,
+                &Ssimulacra2Scorer,
+                prepared_ref,
+            )
+        },
     );
     Ok(DualEncodeResult {
         avif: avif_res?,
@@ -472,6 +541,7 @@ fn encode_palette_ladder(
     opts: &OptimizeOptions,
     webp: &dyn WebpCodec,
     scorer: &dyn PerceptualScorer,
+    prepared: Option<&dyn PreparedReference>,
 ) -> Result<OptimizeResult, OxiimgError> {
     let lossless_params = WebpLosslessParams {
         effort_quality: 75.0,
@@ -499,6 +569,14 @@ fn encode_palette_ladder(
         });
     }
 
+    let owned_prepared = if prepared.is_none() {
+        Some(scorer.prepare_reference(view)?)
+    } else {
+        None
+    };
+    let prepared_ref = prepared
+        .or(owned_prepared.as_deref())
+        .ok_or_else(|| OxiimgError::Metric("missing prepared reference".to_owned()))?;
     let mut best: Option<OptimizeResult> = None;
 
     for (idx, bits) in [1u8, 2u8, 3u8].into_iter().enumerate() {
@@ -506,7 +584,7 @@ fn encode_palette_ladder(
         let quantized = quantize_luma_palette(view, bits)?;
         let encoded = webp.encode_lossless(quantized.as_view(), &lossless_params)?;
         let decoded = webp.decode(&encoded)?;
-        let score = Some(scorer.score(view, decoded.as_view())?);
+        let score = Some(prepared_ref.score_distorted(decoded.as_view())?);
         let met_target = match (target, score) {
             (Some(t), Some(s)) => s >= t,
             (Some(_), None) => false,
@@ -552,6 +630,7 @@ fn encode_avif_lane(
     opts: &OptimizeOptions,
     avif: &dyn AvifCodec,
     scorer: &dyn PerceptualScorer,
+    prepared: Option<&dyn PreparedReference>,
 ) -> Result<OptimizeResult, OxiimgError> {
     let chroma = opts.chroma.unwrap_or_else(|| {
         if !has_alpha && content_class != ContentClass::Color {
@@ -580,7 +659,11 @@ fn encode_avif_lane(
         let bytes = avif.encode(view, &params)?;
         let score = if can_score(view) && opts.target_ssimulacra2.is_some() {
             let decoded = avif.decode(&bytes)?;
-            Some(scorer.score(view, decoded.as_view())?)
+            let s = match prepared {
+                Some(prep) => prep.score_distorted(decoded.as_view())?,
+                None => scorer.score(view, decoded.as_view())?,
+            };
+            Some(s)
         } else {
             None
         };
@@ -606,6 +689,14 @@ fn encode_avif_lane(
     if let Some(target) = opts.target_ssimulacra2
         && can_score(view)
     {
+        let owned_prepared = if prepared.is_none() {
+            Some(scorer.prepare_reference(view)?)
+        } else {
+            None
+        };
+        let prepared_ref = prepared
+            .or(owned_prepared.as_deref())
+            .ok_or_else(|| OxiimgError::Metric("missing prepared reference".to_owned()))?;
         let search_cfg = SearchConfig {
             target_score: target,
             max_probes: opts.max_probes,
@@ -616,7 +707,7 @@ fn encode_avif_lane(
             params.quality = q;
             let bytes = avif.encode(view, &params)?;
             let decoded = avif.decode(&bytes)?;
-            let score = scorer.score(view, decoded.as_view())?;
+            let score = prepared_ref.score_distorted(decoded.as_view())?;
             let len = bytes.len();
             Ok((score, len, bytes))
         })?;
@@ -655,6 +746,7 @@ fn encode_webp_lossy_lane(
     opts: &OptimizeOptions,
     webp: &dyn WebpCodec,
     scorer: &dyn PerceptualScorer,
+    prepared: Option<&dyn PreparedReference>,
 ) -> Result<OptimizeResult, OxiimgError> {
     let base_params = WebpLossyParams {
         quality: f32::from(opts.fixed_quality.unwrap_or(82)),
@@ -670,7 +762,11 @@ fn encode_webp_lossy_lane(
         let bytes = webp.encode_lossy(view, &params)?;
         let score = if can_score(view) && opts.target_ssimulacra2.is_some() {
             let decoded = webp.decode(&bytes)?;
-            Some(scorer.score(view, decoded.as_view())?)
+            let s = match prepared {
+                Some(prep) => prep.score_distorted(decoded.as_view())?,
+                None => scorer.score(view, decoded.as_view())?,
+            };
+            Some(s)
         } else {
             None
         };
@@ -696,6 +792,14 @@ fn encode_webp_lossy_lane(
     if let Some(target) = opts.target_ssimulacra2
         && can_score(view)
     {
+        let owned_prepared = if prepared.is_none() {
+            Some(scorer.prepare_reference(view)?)
+        } else {
+            None
+        };
+        let prepared_ref = prepared
+            .or(owned_prepared.as_deref())
+            .ok_or_else(|| OxiimgError::Metric("missing prepared reference".to_owned()))?;
         let search_cfg = SearchConfig {
             target_score: target,
             q_min: 30,
@@ -708,7 +812,7 @@ fn encode_webp_lossy_lane(
             params.quality = f32::from(q);
             let bytes = webp.encode_lossy(view, &params)?;
             let decoded = webp.decode(&bytes)?;
-            let score = scorer.score(view, decoded.as_view())?;
+            let score = prepared_ref.score_distorted(decoded.as_view())?;
             let len = bytes.len();
             Ok((score, len, bytes))
         })?;

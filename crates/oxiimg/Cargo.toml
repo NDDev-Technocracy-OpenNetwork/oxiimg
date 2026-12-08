@@ -36,6 +36,7 @@ required-features = ["cli"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
+fast-ssim2 = { workspace = true }
 fast_image_resize = { workspace = true }
 hayro = { workspace = true, optional = true }
 image = { workspace = true }
@@ -43,7 +44,6 @@ oxiimg-avif-ffi = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
-ssimulacra2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
@@ -51,4 +51,5 @@ webp = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+ssimulacra2 = { workspace = true }
 tempfile = { workspace = true }
